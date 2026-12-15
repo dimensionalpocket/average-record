@@ -22,6 +22,9 @@ use syn::{Data, DeriveInput, Fields, Type, parse_macro_input};
 /// - `#[model(virtual)]` — non-persisted projection field.
 /// - `#[model(json)]` — persist the field as JSON text using `serde_json`; combine with
 ///   `column = "..."` when the field and column names differ.
+/// - `#[model(belongs_to)]` — non-persisted `Option<Target>` association field populated by
+///   `Query::includes`; combine with `foreign_key = "..."` inside `belongs_to(...)` when the FK
+///   column does not follow `{association_name}_{Target::PRIMARY_KEY}`.
 /// - `#[redacted]` — redacted in `to_json`, `persisted`, and `changes`.
 #[proc_macro_derive(Model, attributes(model, redacted))]
 pub fn derive_model(input: TokenStream) -> TokenStream {
@@ -40,6 +43,10 @@ struct FieldInfo {
     is_primary: bool,
     is_json: bool,
     is_redacted: bool,
+    is_belongs_to: bool,
+    association_name: Option<String>,
+    belongs_to_target: Option<Type>,
+    belongs_to_foreign_key: Option<String>,
 }
 
 #[derive(Default)]
@@ -48,6 +55,8 @@ struct FieldOptions {
     is_virtual: bool,
     is_primary: bool,
     is_json: bool,
+    is_belongs_to: bool,
+    foreign_key: Option<String>,
 }
 
 fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
@@ -73,6 +82,52 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     for field in &named.named {
         let ident = field.ident.clone().expect("named field");
         let options = field_options(field)?;
+        if options.is_belongs_to {
+            if options.is_virtual {
+                return Err(syn::Error::new_spanned(
+                    &ident,
+                    "#[derive(Model)] belongs_to fields are already non-persisted; do not also mark them virtual",
+                ));
+            }
+            if options.is_primary {
+                return Err(syn::Error::new_spanned(
+                    &ident,
+                    "#[derive(Model)] belongs_to fields cannot be primary keys",
+                ));
+            }
+            if options.is_json {
+                return Err(syn::Error::new_spanned(
+                    &ident,
+                    "#[derive(Model)] belongs_to fields cannot be JSON columns",
+                ));
+            }
+            if options.column.is_some() {
+                return Err(syn::Error::new_spanned(
+                    &ident,
+                    "#[derive(Model)] belongs_to fields cannot use `column = \"...\"`",
+                ));
+            }
+        } else if options.foreign_key.is_some() {
+            return Err(syn::Error::new_spanned(
+                &ident,
+                "#[derive(Model)] `foreign_key` is only valid inside `#[model(belongs_to(...))]`",
+            ));
+        }
+        let belongs_to_target = if options.is_belongs_to {
+            Some(option_inner_type(&field.ty).cloned().ok_or_else(|| {
+                syn::Error::new_spanned(
+                    &field.ty,
+                    format!(
+                        "#[derive(Model)] belongs_to field `{ident}` must have type `Option<Target>`"
+                    ),
+                )
+            })?)
+        } else {
+            None
+        };
+        let association_name = options
+            .is_belongs_to
+            .then(|| ident.to_string().trim_start_matches("r#").to_string());
         let column = options.column.unwrap_or_else(|| ident.to_string());
         fields.push(FieldInfo {
             ident,
@@ -85,13 +140,21 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 .attrs
                 .iter()
                 .any(|attr| attr.path().is_ident("redacted")),
+            is_belongs_to: options.is_belongs_to,
+            association_name,
+            belongs_to_target,
+            belongs_to_foreign_key: options.foreign_key,
         });
     }
 
     let primary = fields
         .iter()
         .find(|field| field.is_primary)
-        .or_else(|| fields.iter().find(|field| !field.is_virtual && field.column == "id"))
+        .or_else(|| {
+            fields
+                .iter()
+                .find(|field| !field.is_virtual && !field.is_belongs_to && field.column == "id")
+        })
         .ok_or_else(|| {
             syn::Error::new_spanned(
                 name,
@@ -108,7 +171,10 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
         ));
     }
 
-    let persisted: Vec<&FieldInfo> = fields.iter().filter(|field| !field.is_virtual).collect();
+    let persisted: Vec<&FieldInfo> = fields
+        .iter()
+        .filter(|field| !field.is_virtual && !field.is_belongs_to)
+        .collect();
     let columns: Vec<&str> = persisted
         .iter()
         .map(|field| field.column.as_str())
@@ -127,6 +193,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     validate_timestamps(name, &persisted, &timestamps)?;
     let timestamp_columns = [timestamps.created.as_deref(), timestamps.updated.as_deref()];
     validate_json_fields(&fields, primary, &timestamp_columns)?;
+    validate_belongs_to_fields(&fields, &persisted)?;
     let created_column = option_str(&timestamps.created);
     let updated_column = option_str(&timestamps.updated);
     let timestamp_format = match timestamps.format {
@@ -137,36 +204,85 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     let from_row_fields = fields.iter().map(|field| {
         let ident = &field.ident;
         let column = &field.column;
-        if field.is_virtual {
+        if field.is_belongs_to {
+            let decode = belongs_to_decode_expr(field);
+            quote! {
+                #ident: #decode
+            }
+        } else if field.is_virtual {
             let ty = &field.ty;
             quote! {
                 #ident: row.try_get::<#ty, _>(#column).ok().flatten()
             }
-        } else if field.is_json {
-            let ty = &field.ty;
-            if let Some(inner) = option_inner_type(ty) {
-                quote! {
-                    #ident: match row.try_get::<::std::option::Option<::std::string::String>, _>(#column)? {
-                        ::std::option::Option::Some(raw) => ::std::option::Option::Some(
-                            average_record::__private::json_from_sql::<#inner>(&raw, #table, #column)?
-                        ),
-                        ::std::option::Option::None => ::std::option::Option::None,
-                    }
-                }
-            } else {
-                quote! {
-                    #ident: {
-                        let raw: ::std::string::String = row.try_get(#column)?;
-                        average_record::__private::json_from_sql::<#ty>(&raw, #table, #column)?
-                    }
-                }
-            }
         } else {
+            let value = persisted_field_value(field, &table, &quote!(#column));
             quote! {
-                #ident: row.try_get(#column)?
+                #ident: #value
             }
         }
     });
+
+    let from_row_prefixed_fields = fields.iter().map(|field| {
+        let ident = &field.ident;
+        if field.is_belongs_to || field.is_virtual {
+            quote! {
+                #ident: ::std::option::Option::None
+            }
+        } else {
+            let column = &field.column;
+            let value = persisted_field_value(field, &table, &quote!(__column.as_str()));
+            quote! {
+                #ident: {
+                    let __column = ::std::format!("{}{}", prefix, #column);
+                    #value
+                }
+            }
+        }
+    });
+
+    let belongs_to_entries = fields
+        .iter()
+        .filter(|field| field.is_belongs_to)
+        .map(|field| {
+            let name = field
+                .association_name
+                .as_deref()
+                .expect("belongs_to association has a name");
+            let prefix = format!("{name}__");
+            let target = field
+                .belongs_to_target
+                .as_ref()
+                .expect("belongs_to association has a target type");
+            let foreign_key = match &field.belongs_to_foreign_key {
+                Some(foreign_key) => quote!(::std::option::Option::Some(#foreign_key)),
+                None => quote!(::std::option::Option::None),
+            };
+            quote! {
+                average_record::BelongsTo {
+                    name: #name,
+                    target_table: <#target as average_record::Model>::TABLE_NAME,
+                    target_columns: <#target as average_record::Model>::COLUMNS,
+                    target_primary_key: <#target as average_record::Model>::PRIMARY_KEY,
+                    foreign_key: #foreign_key,
+                    prefix: #prefix,
+                }
+            }
+        });
+
+    let association_consts = fields
+        .iter()
+        .filter(|field| field.is_belongs_to)
+        .map(|field| {
+            let name = field
+                .association_name
+                .as_deref()
+                .expect("belongs_to association has a name");
+            let const_ident = syn::Ident::new(&name.to_ascii_uppercase(), field.ident.span());
+            quote! {
+                /// Association name for use with `Query::includes`.
+                pub const #const_ident: &'static str = #name;
+            }
+        });
 
     let to_values = persisted.iter().map(|field| {
         let ident = &field.ident;
@@ -264,11 +380,22 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 updated: #updated_column,
                 format: average_record::TimestampFormat::#timestamp_format,
             };
+            const BELONGS_TO: &'static [average_record::BelongsTo] = &[#(#belongs_to_entries),*];
 
             fn from_row(row: &average_record::__private::sqlx::sqlite::SqliteRow) -> average_record::Result<Self> {
                 use average_record::__private::sqlx::Row as _;
                 ::std::result::Result::Ok(Self {
                     #(#from_row_fields),*
+                })
+            }
+
+            fn from_row_prefixed(
+                row: &average_record::__private::sqlx::sqlite::SqliteRow,
+                prefix: &str,
+            ) -> average_record::Result<Self> {
+                use average_record::__private::sqlx::Row as _;
+                ::std::result::Result::Ok(Self {
+                    #(#from_row_prefixed_fields),*
                 })
             }
 
@@ -295,6 +422,8 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
         }
 
         impl #impl_generics #name #ty_generics #where_clause {
+            #(#association_consts)*
+
             /// Validates the record against its declarative field rules and
             /// [`ModelHooks::validate_custom`](average_record::ModelHooks::validate_custom).
             ///
@@ -546,11 +675,123 @@ fn field_options(field: &syn::Field) -> syn::Result<FieldOptions> {
                 options.is_primary = true;
             } else if meta.path.is_ident("json") {
                 options.is_json = true;
+            } else if meta.path.is_ident("belongs_to") {
+                options.is_belongs_to = true;
+                if meta.input.peek(syn::token::Paren) {
+                    meta.parse_nested_meta(|inner| {
+                        if inner.path.is_ident("foreign_key") {
+                            let value: syn::LitStr = inner.value()?.parse()?;
+                            options.foreign_key = Some(value.value());
+                            Ok(())
+                        } else {
+                            Err(inner.error(
+                                "unknown `belongs_to` option; expected `foreign_key = \"...\"`",
+                            ))
+                        }
+                    })?;
+                }
+            } else if meta.path.is_ident("foreign_key") {
+                return Err(meta.error(
+                    "`foreign_key` must be nested inside `#[model(belongs_to(foreign_key = \"...\"))]`",
+                ));
             }
             Ok(())
         })?;
     }
     Ok(options)
+}
+
+fn persisted_field_value(field: &FieldInfo, table: &str, column: &TokenStream2) -> TokenStream2 {
+    let ty = &field.ty;
+    if field.is_json {
+        if let Some(inner) = option_inner_type(ty) {
+            quote! {
+                match row.try_get::<::std::option::Option<::std::string::String>, _>(#column)? {
+                    ::std::option::Option::Some(raw) => ::std::option::Option::Some(
+                        average_record::__private::json_from_sql::<#inner>(&raw, #table, #column)?
+                    ),
+                    ::std::option::Option::None => ::std::option::Option::None,
+                }
+            }
+        } else {
+            quote! {
+                {
+                    let raw: ::std::string::String = row.try_get(#column)?;
+                    average_record::__private::json_from_sql::<#ty>(&raw, #table, #column)?
+                }
+            }
+        }
+    } else {
+        quote! {
+            row.try_get(#column)?
+        }
+    }
+}
+
+fn belongs_to_decode_expr(field: &FieldInfo) -> TokenStream2 {
+    let target = field
+        .belongs_to_target
+        .as_ref()
+        .expect("belongs_to association has a target type");
+    let prefix = format!(
+        "{}__",
+        field
+            .association_name
+            .as_deref()
+            .expect("belongs_to association has a name")
+    );
+    let prefix = prefix.as_str();
+    quote! {
+        {
+            let __prefix = #prefix;
+            let __pk_column = ::std::format!(
+                "{}{}",
+                __prefix,
+                <#target as average_record::Model>::PRIMARY_KEY
+            );
+            if average_record::__private::row_has_column(row, &__pk_column) {
+                let __pk: ::std::option::Option<i64> = row
+                    .try_get::<::std::option::Option<i64>, _>(__pk_column.as_str())?;
+                if __pk.is_some() {
+                    ::std::option::Option::Some(
+                        <#target as average_record::Model>::from_row_prefixed(row, __prefix)?
+                    )
+                } else {
+                    ::std::option::Option::None
+                }
+            } else {
+                ::std::option::Option::None
+            }
+        }
+    }
+}
+
+fn validate_belongs_to_fields(fields: &[FieldInfo], persisted: &[&FieldInfo]) -> syn::Result<()> {
+    for field in fields.iter().filter(|field| field.is_belongs_to) {
+        let Some(foreign_key) = &field.belongs_to_foreign_key else {
+            continue;
+        };
+        let Some(fk_field) = persisted
+            .iter()
+            .find(|candidate| candidate.column == *foreign_key)
+        else {
+            return Err(syn::Error::new_spanned(
+                &field.ident,
+                format!(
+                    "#[derive(Model)] belongs_to: foreign-key column `{foreign_key}` is not a persisted column of this model"
+                ),
+            ));
+        };
+        if !(is_i64(&fk_field.ty) || is_option_i64(&fk_field.ty)) {
+            return Err(syn::Error::new_spanned(
+                &fk_field.ident,
+                format!(
+                    "#[derive(Model)] belongs_to: foreign-key column `{foreign_key}` must be `i64` or `Option<i64>`"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_json_fields(

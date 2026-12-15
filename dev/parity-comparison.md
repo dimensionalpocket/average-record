@@ -44,6 +44,7 @@ design choice, except `backupToFile`, which has no Rust equivalent at any layer.
 | Typed error enum: `Error::{Validation, Sqlite, Io, Migration, Record, Json}` returned from every API | `rust/average-record/src/error.rs` | Bun throws plain `Error` subclasses (`RecordInvalid` carries the array); there is no single typed enum over every failure mode. |
 | Models implemented without the derive macro | `rust/average-record/src/model.rs` | Macro-free escape hatch; Bun's class model is inherently manual. |
 | **Typed JSON columns** (`#[model(json)]`) plus fallible `to_values` / JSON-aware `to_json` | `rust/average-record/src/model.rs`, `rust/average-record-derive/src/lib.rs` | A persisted field keeps its typed Rust value (`Vec<T>`, struct, `serde_json::Value`, etc.) while stored as JSON `TEXT`, with `Option<T>` mapped to SQL `NULL` and `to_json`/`Serialize` emitting decoded values. Bun has no equivalent column codec configuration in this plan. |
+| **Named `belongs_to` associations** (`#[model(belongs_to)]` + `Query::includes`) | `rust/average-record/src/model.rs`, `rust/average-record/src/query.rs`, `rust/average-record-derive/src/lib.rs` | Non-persisted association fields prefixed from a `LEFT JOIN` with no N+1 lookups. Bun's `ApplicationRecord` has no association/includes layer. |
 
 ## Parity (no gap, despite surface differences)
 

@@ -1145,6 +1145,34 @@ assertions needing no database where possible, and `sqlite::memory:` + `#[tokio:
 - Phase 0 only needs to validate real-data `bool` decoding and classify any small-integer column as
   an enum/status/count vs a true flag.
 
+## Associations (resolved approach)
+
+Associations are named, non-persisted fields populated explicitly through `Query::includes` rather
+than methods or lazy proxies.
+
+- **Declaration:** `#[model(belongs_to)] role: Option<Role>` on the parent; the field name is the
+  association name and the field is excluded from `COLUMNS`, writes, JSON, and validation.
+- **Foreign keys:** the default is `{association_name}_{Target::PRIMARY_KEY}`, not a hard-coded
+  `_id` (`Role::PRIMARY_KEY == "id"` → `role_id`; `"uuid"` → `role_uuid`). An explicit
+  `foreign_key = "..."` override is available. The macro cannot evaluate another model's
+  `PRIMARY_KEY`, so default FK resolution and validation happen in `includes()` against the
+  parent's `COLUMNS`; explicit overrides are validated at compile time.
+- **Metadata:** `Model::BELONGS_TO: &'static [BelongsTo]` holds name, target table/columns/PK, FK
+  override, and result prefix. The derive emits `User::ROLE`-style name constants.
+- **Query API:** `Query::includes(impl Into<AssociationName>)` accepts `&str`, `String`, and the
+  generated constants. It adds a `LEFT JOIN <target> AS <association>` and prefixed target columns
+  (`role__id`, `role__name`, …); untouched default `*` becomes `{table}.*` while user columns stay
+  unprefixed. Structured conditions/fuzzy searches/orderings are qualified with the main table
+  while includes are active; `count()` ignores association joins.
+- **Decoding:** `Model::from_row_prefixed(row, prefix)` is generated for derived models. Generated
+  `from_row` fills an association when its prefixed PK column is present and non-null, otherwise
+  leaves it `None` (not included, null FK, or missing target). Nested includes are not supported in
+  this phase.
+- **Single query:** `User::query().includes("role")?.all(&mut conn)` executes one SQL statement and
+  populates `user.role`; there is no per-row lookup.
+- **Phase order:** `belongs_to` first, then `has_many`, `has_one`, and
+  `has_and_belongs_to_many`, to be designed separately.
+
 ## Dependencies
 
 Recommended after weighing performance, maintenance health, and industry adoption. Versions and

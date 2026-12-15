@@ -9,7 +9,7 @@ use sqlx::sqlite::SqliteRow;
 use sqlx::{AssertSqlSafe, Column, Row, Sqlite, SqliteConnection, TypeInfo, ValueRef};
 
 use crate::error::{Error, Result};
-use crate::model::Model;
+use crate::model::{BelongsTo, Model};
 
 /// A row decoded into a map of column name to [`SqlValue`].
 pub type ValueMap = HashMap<String, SqlValue>;
@@ -224,6 +224,44 @@ impl fmt::Display for Direction {
     }
 }
 
+/// The name of a model association accepted by [`Query::includes`].
+///
+/// Accepts `&str`, `String`, and generated associated constants such as `User::ROLE` via
+/// `impl Into<AssociationName>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssociationName(std::borrow::Cow<'static, str>);
+
+impl AssociationName {
+    /// Returns the association name as a string slice.
+    pub fn as_str(&self) -> &str {
+        self.0.as_ref()
+    }
+}
+
+impl From<&str> for AssociationName {
+    fn from(value: &str) -> Self {
+        Self(std::borrow::Cow::Owned(value.to_string()))
+    }
+}
+
+impl From<String> for AssociationName {
+    fn from(value: String) -> Self {
+        Self(std::borrow::Cow::Owned(value))
+    }
+}
+
+impl From<&String> for AssociationName {
+    fn from(value: &String) -> Self {
+        Self(std::borrow::Cow::Owned(value.clone()))
+    }
+}
+
+impl fmt::Display for AssociationName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// The SQL text and bind parameters produced by [`Query::to_sql`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeneratedSql {
@@ -238,14 +276,76 @@ pub struct GeneratedSql {
 /// The builder holds no database handle; terminals take a connection.
 pub struct Query<M: Model> {
     model: PhantomData<M>,
-    conditions: Vec<String>,
+    conditions: Vec<Condition>,
     params: Vec<SqlValue>,
     joins: Vec<String>,
     join_params: Vec<SqlValue>,
-    order_by: Vec<String>,
+    order_by: Vec<OrderBy>,
     limit: Option<i64>,
     offset: Option<i64>,
     select: Vec<String>,
+    includes: Vec<BelongsTo>,
+}
+
+#[derive(Debug, Clone)]
+enum Condition {
+    /// A single validated column followed by a prebuilt SQL suffix (`" = ?"`, `" IN (?, ?)"`).
+    Structured {
+        column: String,
+        suffix: String,
+    },
+    /// One whitespace-separated fuzzy-search term group.
+    Fuzzy {
+        columns: Vec<FuzzyColumn>,
+    },
+    Literal(String),
+}
+
+#[derive(Debug, Clone)]
+enum FuzzyColumn {
+    Column(String),
+    Literal(String),
+}
+
+#[derive(Debug, Clone)]
+enum OrderBy {
+    Column {
+        column: String,
+        direction: Direction,
+    },
+    Literal {
+        expression: String,
+        direction: Direction,
+    },
+}
+
+fn qualify_column(table: &str, column: &str, qualify: bool) -> String {
+    if qualify && !column.contains('.') {
+        format!("{table}.{column}")
+    } else {
+        column.to_string()
+    }
+}
+
+fn render_condition(condition: &Condition, table: &str, qualify: bool) -> String {
+    match condition {
+        Condition::Structured { column, suffix } => {
+            format!("{}{suffix}", qualify_column(table, column, qualify))
+        }
+        Condition::Fuzzy { columns } => {
+            let fragments: Vec<String> = columns
+                .iter()
+                .map(|column| match column {
+                    FuzzyColumn::Column(column) => {
+                        format!("{} LIKE ?", qualify_column(table, column, qualify))
+                    }
+                    FuzzyColumn::Literal(sql) => sql.clone(),
+                })
+                .collect();
+            format!("({})", fragments.join(" OR "))
+        }
+        Condition::Literal(sql) => sql.clone(),
+    }
 }
 
 impl<M: Model> Default for Query<M> {
@@ -266,6 +366,7 @@ impl<M: Model> Clone for Query<M> {
             limit: self.limit,
             offset: self.offset,
             select: self.select.clone(),
+            includes: self.includes.clone(),
         }
     }
 }
@@ -282,7 +383,50 @@ impl<M: Model> Query<M> {
             limit: None,
             offset: None,
             select: vec!["*".to_string()],
+            includes: Vec::new(),
         }
+    }
+
+    /// Adds a named `belongs_to` association to the query joins and row projection.
+    ///
+    /// Unknown association names, and associations whose resolved foreign key is not a persisted
+    /// column of this model, return [`Error::Record`]. Repeated calls with the same association
+    /// name are idempotent.
+    pub fn includes(mut self, name: impl Into<AssociationName>) -> Result<Self> {
+        let name = name.into();
+        let Some(association) = M::BELONGS_TO
+            .iter()
+            .find(|association| association.name == name.as_str())
+            .copied()
+        else {
+            return Err(Error::Record(format!(
+                "unknown association `{}` for table `{}`",
+                name.as_str(),
+                M::TABLE_NAME
+            )));
+        };
+
+        let foreign_key = association.foreign_key();
+        if !M::COLUMNS
+            .iter()
+            .any(|column| *column == foreign_key.as_ref())
+        {
+            return Err(Error::Record(format!(
+                "association `{}` on `{}` uses unknown foreign key column `{}`",
+                association.name,
+                M::TABLE_NAME,
+                foreign_key
+            )));
+        }
+
+        if !self
+            .includes
+            .iter()
+            .any(|existing| existing.name == association.name)
+        {
+            self.includes.push(association);
+        }
+        Ok(self)
     }
 
     /// Appends a fragment to the `SELECT` list.
@@ -351,7 +495,10 @@ impl<M: Model> Query<M> {
     ) -> Result<Self> {
         let column = column.into();
         ensure_column::<M>(&column)?;
-        self.conditions.push(format!("{column} {operator} ?"));
+        self.conditions.push(Condition::Structured {
+            column,
+            suffix: format!(" {operator} ?"),
+        });
         self.params.push(value.into());
         Ok(self)
     }
@@ -366,8 +513,10 @@ impl<M: Model> Query<M> {
         ensure_column::<M>(&column)?;
         let values: Vec<SqlValue> = values.into_iter().map(Into::into).collect();
         let placeholders = vec!["?"; values.len()].join(", ");
-        self.conditions
-            .push(format!("{column} IN ({placeholders})"));
+        self.conditions.push(Condition::Structured {
+            column,
+            suffix: format!(" IN ({placeholders})"),
+        });
         self.params.extend(values);
         Ok(self)
     }
@@ -382,8 +531,10 @@ impl<M: Model> Query<M> {
         ensure_column::<M>(&column)?;
         let values: Vec<SqlValue> = values.into_iter().map(Into::into).collect();
         let placeholders = vec!["?"; values.len()].join(", ");
-        self.conditions
-            .push(format!("{column} NOT IN ({placeholders})"));
+        self.conditions.push(Condition::Structured {
+            column,
+            suffix: format!(" NOT IN ({placeholders})"),
+        });
         self.params.extend(values);
         Ok(self)
     }
@@ -399,7 +550,7 @@ impl<M: Model> Query<M> {
         let sql = sql.into();
         let params: Vec<SqlValue> = params.into_iter().map(Into::into).collect();
         ensure_placeholder_arity("where_raw", &sql, params.len())?;
-        self.conditions.push(sql);
+        self.conditions.push(Condition::Literal(sql));
         self.params.extend(params);
         Ok(self)
     }
@@ -423,22 +574,23 @@ impl<M: Model> Query<M> {
 
         for word in terms.as_ref().split_whitespace() {
             let pattern = format!("%{word}%");
-            let mut fragments = Vec::with_capacity(columns.len());
+            let mut fuzzy_columns = Vec::with_capacity(columns.len());
             let mut term_params = Vec::new();
             for column in &columns {
                 let placeholders = column.matches('?').count();
                 if placeholders > 0 {
-                    fragments.push(column.clone());
+                    fuzzy_columns.push(FuzzyColumn::Literal(column.clone()));
                     for _ in 0..placeholders {
                         term_params.push(SqlValue::Text(pattern.clone()));
                     }
                 } else {
-                    fragments.push(format!("{column} LIKE ?"));
+                    fuzzy_columns.push(FuzzyColumn::Column(column.clone()));
                     term_params.push(SqlValue::Text(pattern.clone()));
                 }
             }
-            self.conditions
-                .push(format!("({})", fragments.join(" OR ")));
+            self.conditions.push(Condition::Fuzzy {
+                columns: fuzzy_columns,
+            });
             self.params.extend(term_params);
         }
         Ok(self)
@@ -448,15 +600,16 @@ impl<M: Model> Query<M> {
     pub fn order_by(mut self, column: impl Into<String>, direction: Direction) -> Result<Self> {
         let column = column.into();
         ensure_order_column::<M>(&column)?;
-        self.order_by
-            .push(format!("{column} {}", direction.as_str()));
+        self.order_by.push(OrderBy::Column { column, direction });
         Ok(self)
     }
 
     /// Adds a raw `ORDER BY` expression (for example an alias or subquery).
     pub fn order_by_raw(mut self, expression: impl Into<String>, direction: Direction) -> Self {
-        self.order_by
-            .push(format!("{} {}", expression.into(), direction.as_str()));
+        self.order_by.push(OrderBy::Literal {
+            expression: expression.into(),
+            direction,
+        });
         self
     }
 
@@ -479,12 +632,74 @@ impl<M: Model> Query<M> {
         self.build_sql()
     }
 
+    fn build_select(&self) -> Vec<String> {
+        let mut select = self.select.clone();
+        if self.includes.is_empty() || select.is_empty() {
+            return select;
+        }
+        for fragment in &mut select {
+            if fragment == "*" {
+                *fragment = format!("{}.*", M::TABLE_NAME);
+            }
+        }
+        for association in &self.includes {
+            for column in association.target_columns {
+                select.push(format!(
+                    "{}.{column} AS {}{column}",
+                    association.name, association.prefix
+                ));
+            }
+        }
+        select
+    }
+
+    fn include_joins(&self) -> Vec<String> {
+        self.includes
+            .iter()
+            .map(|association| {
+                format!(
+                    "LEFT JOIN {} AS {} ON {}.{} = {}.{}",
+                    association.target_table,
+                    association.name,
+                    association.name,
+                    association.target_primary_key,
+                    M::TABLE_NAME,
+                    association.foreign_key()
+                )
+            })
+            .collect()
+    }
+
     fn build_sql(&self) -> GeneratedSql {
-        let mut sql = format!("SELECT {} FROM {}", self.select.join(", "), M::TABLE_NAME);
-        append_joins_conditions(&mut sql, &self.joins, &self.conditions);
+        let select = self.build_select();
+        let mut sql = format!("SELECT {} FROM {}", select.join(", "), M::TABLE_NAME);
+        let mut joins = self.joins.clone();
+        joins.extend(self.include_joins());
+        let qualify = !self.includes.is_empty();
+        let conditions: Vec<String> = self
+            .conditions
+            .iter()
+            .map(|condition| render_condition(condition, M::TABLE_NAME, qualify))
+            .collect();
+        append_joins_conditions(&mut sql, &joins, &conditions);
         if !self.order_by.is_empty() {
+            let fragments: Vec<String> = self
+                .order_by
+                .iter()
+                .map(|order| match order {
+                    OrderBy::Column { column, direction } => format!(
+                        "{} {}",
+                        qualify_column(M::TABLE_NAME, column, qualify),
+                        direction.as_str()
+                    ),
+                    OrderBy::Literal {
+                        expression,
+                        direction,
+                    } => format!("{expression} {}", direction.as_str()),
+                })
+                .collect();
             sql.push_str(" ORDER BY ");
-            sql.push_str(&self.order_by.join(", "));
+            sql.push_str(&fragments.join(", "));
         }
         if let Some(limit) = self.limit {
             sql.push_str(&format!(" LIMIT {limit}"));
@@ -509,7 +724,12 @@ impl<M: Model> Query<M> {
 
     fn build_count_sql(&self) -> GeneratedSql {
         let mut sql = format!("SELECT COUNT(*) as count FROM {}", M::TABLE_NAME);
-        append_joins_conditions(&mut sql, &self.joins, &self.conditions);
+        let conditions: Vec<String> = self
+            .conditions
+            .iter()
+            .map(|condition| render_condition(condition, M::TABLE_NAME, false))
+            .collect();
+        append_joins_conditions(&mut sql, &self.joins, &conditions);
         GeneratedSql {
             sql,
             params: merge_params(&self.join_params, &self.params),
@@ -695,11 +915,93 @@ mod tests {
     use super::*;
     use crate::test_support::TestModel;
 
+    #[derive(Debug, Clone, Default)]
+    struct Role {
+        id: i64,
+        name: String,
+    }
+
+    impl Model for Role {
+        const TABLE_NAME: &'static str = "roles";
+        const COLUMNS: &'static [&'static str] = &["id", "name"];
+
+        fn from_row(row: &SqliteRow) -> Result<Self> {
+            Ok(Self {
+                id: row.try_get("id")?,
+                name: row.try_get("name")?,
+            })
+        }
+
+        fn to_values(&self) -> Result<Vec<SqlValue>> {
+            Ok(vec![self.id.into(), self.name.clone().into()])
+        }
+
+        fn primary_key_value(&self) -> i64 {
+            self.id
+        }
+
+        fn set_primary_key(&mut self, id: i64) {
+            self.id = id;
+        }
+    }
+
+    #[derive(Debug, Clone, Default)]
+    struct UserWithRole {
+        id: i64,
+        role_id: i64,
+        name: String,
+    }
+
+    impl Model for UserWithRole {
+        const TABLE_NAME: &'static str = "users";
+        const COLUMNS: &'static [&'static str] = &["id", "role_id", "name"];
+        const BELONGS_TO: &'static [BelongsTo] = &[BelongsTo {
+            name: "role",
+            target_table: Role::TABLE_NAME,
+            target_columns: Role::COLUMNS,
+            target_primary_key: Role::PRIMARY_KEY,
+            foreign_key: None,
+            prefix: "role__",
+        }];
+
+        fn from_row(row: &SqliteRow) -> Result<Self> {
+            Ok(Self {
+                id: row.try_get("id")?,
+                role_id: row.try_get("role_id")?,
+                name: row.try_get("name")?,
+            })
+        }
+
+        fn to_values(&self) -> Result<Vec<SqlValue>> {
+            Ok(vec![
+                self.id.into(),
+                self.role_id.into(),
+                self.name.clone().into(),
+            ])
+        }
+
+        fn primary_key_value(&self) -> i64 {
+            self.id
+        }
+
+        fn set_primary_key(&mut self, id: i64) {
+            self.id = id;
+        }
+    }
+
     fn sql(query: &Query<TestModel>) -> String {
         query.to_sql().sql
     }
 
     fn params(query: &Query<TestModel>) -> Vec<SqlValue> {
+        query.to_sql().params
+    }
+
+    fn sql_for(query: &Query<UserWithRole>) -> String {
+        query.to_sql().sql
+    }
+
+    fn params_for(query: &Query<UserWithRole>) -> Vec<SqlValue> {
         query.to_sql().params
     }
 
@@ -1036,6 +1338,139 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(raw[0].get("n"), Some(&SqlValue::Integer(2)));
+    }
+
+    #[test]
+    fn includes_adds_left_join_and_prefixed_target_columns() {
+        let query = UserWithRole::query().includes("role").unwrap();
+        assert_eq!(
+            sql_for(&query),
+            "SELECT users.*, role.id AS role__id, role.name AS role__name \
+             FROM users LEFT JOIN roles AS role ON role.id = users.role_id"
+        );
+        assert!(params_for(&query).is_empty());
+    }
+
+    #[test]
+    fn includes_accepts_strings_and_deduplicates() {
+        let query = UserWithRole::query()
+            .includes(String::from("role"))
+            .unwrap()
+            .includes("role")
+            .unwrap();
+        assert_eq!(
+            sql_for(&query),
+            "SELECT users.*, role.id AS role__id, role.name AS role__name \
+             FROM users LEFT JOIN roles AS role ON role.id = users.role_id"
+        );
+    }
+
+    #[test]
+    fn includes_rejects_unknown_associations() {
+        let error = UserWithRole::query().includes("missing").err().unwrap();
+        match error {
+            Error::Record(message) => {
+                assert!(message.contains("unknown association `missing`"));
+                assert!(message.contains("users"));
+            }
+            other => panic!("expected Error::Record, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn includes_rewrites_bare_star_in_select_fragments() {
+        let appended = UserWithRole::query().select("id").includes("role").unwrap();
+        assert_eq!(
+            sql_for(&appended),
+            "SELECT users.*, id, role.id AS role__id, role.name AS role__name \
+             FROM users LEFT JOIN roles AS role ON role.id = users.role_id"
+        );
+
+        let explicit = UserWithRole::query()
+            .select_clear()
+            .select("users.id, users.name")
+            .includes("role")
+            .unwrap();
+        assert_eq!(
+            sql_for(&explicit),
+            "SELECT users.id, users.name, role.id AS role__id, role.name AS role__name \
+             FROM users LEFT JOIN roles AS role ON role.id = users.role_id"
+        );
+
+        let empty = UserWithRole::query()
+            .select_clear()
+            .includes("role")
+            .unwrap();
+        assert_eq!(
+            sql_for(&empty),
+            "SELECT  FROM users LEFT JOIN roles AS role ON role.id = users.role_id"
+        );
+    }
+
+    #[test]
+    fn includes_qualify_structured_conditions_and_ordering() {
+        let query = UserWithRole::query()
+            .where_eq("name", "Alice")
+            .unwrap()
+            .fuzzy_search("ali", ["name"])
+            .unwrap()
+            .order_by("name", Direction::Desc)
+            .unwrap()
+            .includes("role")
+            .unwrap();
+        assert_eq!(
+            sql_for(&query),
+            "SELECT users.*, role.id AS role__id, role.name AS role__name \
+             FROM users LEFT JOIN roles AS role ON role.id = users.role_id \
+             WHERE users.name = ? AND (users.name LIKE ?) ORDER BY users.name DESC"
+        );
+        assert_eq!(params_for(&query), vec![text("Alice"), text("%ali%")]);
+
+        let qualified = UserWithRole::query()
+            .order_by("users.name", Direction::Asc)
+            .unwrap()
+            .includes("role")
+            .unwrap();
+        assert!(sql_for(&qualified).ends_with("ORDER BY users.name ASC"));
+    }
+
+    #[test]
+    fn includes_keep_condition_params_after_join_params() {
+        let query = UserWithRole::query()
+            .join(
+                "INNER JOIN memberships m ON m.user_id = users.id AND m.level > ?",
+                [7],
+            )
+            .unwrap()
+            .where_eq("name", "Alice")
+            .unwrap()
+            .includes("role")
+            .unwrap();
+        assert_eq!(
+            sql_for(&query),
+            "SELECT users.*, role.id AS role__id, role.name AS role__name \
+             FROM users INNER JOIN memberships m ON m.user_id = users.id AND m.level > ? \
+             LEFT JOIN roles AS role ON role.id = users.role_id WHERE users.name = ?"
+        );
+        assert_eq!(
+            params_for(&query),
+            vec![SqlValue::Integer(7), text("Alice")]
+        );
+    }
+
+    #[test]
+    fn includes_are_ignored_by_count_sql() {
+        let query = UserWithRole::query()
+            .where_eq("name", "Alice")
+            .unwrap()
+            .includes("role")
+            .unwrap();
+        let generated = query.build_count_sql();
+        assert_eq!(
+            generated.sql,
+            "SELECT COUNT(*) as count FROM users WHERE name = ?"
+        );
+        assert_eq!(generated.params, vec![text("Alice")]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

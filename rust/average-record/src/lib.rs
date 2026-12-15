@@ -49,8 +49,8 @@ pub use average_record_derive::Model;
 
 pub use changes::{Change, Changes, TrackedChanges};
 pub use error::{Error, Result};
-pub use model::{Model, ModelHooks, SaveOptions, TimestampFormat, Timestamps};
-pub use query::{Direction, GeneratedSql, Query, SqlValue, ValueMap};
+pub use model::{BelongsTo, Model, ModelHooks, SaveOptions, TimestampFormat, Timestamps};
+pub use query::{AssociationName, Direction, GeneratedSql, Query, SqlValue, ValueMap};
 pub use validation::ValidationError;
 
 #[cfg(feature = "cli")]
@@ -60,7 +60,7 @@ pub use migrations::{MigrationDirection, Migrator, MigratorOptions};
 /// Implementation details re-exported for the derive macro. Not part of the public API.
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::model::{json_from_sql, json_to_sql};
+    pub use crate::model::{json_from_sql, json_to_sql, row_has_column};
     pub use crate::validation::collect as validation_errors;
     pub use serde;
     pub use serde_json;

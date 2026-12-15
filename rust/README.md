@@ -13,6 +13,7 @@ on top of the connection you give it.
 - [Defining a model](#defining-a-model)
 - [Primary keys](#primary-keys)
 - [JSON columns](#json-columns)
+- [Associations](#associations)
 - [CRUD](#crud)
 - [Queries](#queries)
 - [Validation](#validation)
@@ -245,6 +246,7 @@ pub struct User {
 | `#[model(column = "locked")]` | field     | Maps a Rust field to a differently named column.                        |
 | `#[model(json)]`              | field     | Serialize/deserialize the field with `serde_json` into its column (combine with `#[model(column = "...")]`); the field type must implement `Serialize`/`DeserializeOwned`. |
 | `#[model(virtual)]`           | field     | Non-persisted projection field (excluded from `COLUMNS` and writes).    |
+| `#[model(belongs_to)]`        | field     | Non-persisted `Option<Target>` association field populated by `Query::includes`; optional `foreign_key = "..."` overrides the default FK name. |
 | `#[redacted]`                 | field     | Redacted in `to_json`, `persisted`, and `changes` when redaction is on. |
 | `#[validate(...)]`            | field     | Field validation rules (from `validator`).                              |
 
@@ -497,6 +499,97 @@ impl ModelHooks for Role {}
 
 ---
 
+## Associations
+
+Associations are named, non-persisted fields populated explicitly with `Query::includes`. The first
+supported association type is `belongs_to`.
+
+```rust
+use average_record::{Direction, Model, ModelHooks};
+
+#[derive(Model, Debug, Clone, Default)]
+#[model(table = "roles")]
+pub struct Role {
+    #[model(primary_key)]
+    pub id: i64,
+    pub name: String,
+}
+
+impl ModelHooks for Role {}
+
+#[derive(Model, Debug, Clone, Default)]
+#[model(table = "users")]
+pub struct User {
+    #[model(primary_key)]
+    pub id: i64,
+    pub role_id: i64,              // Option<i64> for a nullable FK
+    pub name: String,
+
+    #[model(belongs_to)]
+    pub role: Option<Role>,        // not persisted; populated by includes("role")
+}
+
+impl ModelHooks for User {}
+
+let users: Vec<User> = User::query()
+    .where_eq("name", "Alice")?
+    .includes("role")?
+    .order_by("name", Direction::Asc)?
+    .all(&mut conn)
+    .await?;
+
+for user in &users {
+    if let Some(role) = &user.role {
+        println!("{}: {}", user.name, role.name);
+    }
+}
+```
+
+The association name is the field name (`role`). The default foreign key is
+`{association_name}_{Target::PRIMARY_KEY}` on the parent model:
+
+- `Role::PRIMARY_KEY == "id"` → `users.role_id`
+- `Role::PRIMARY_KEY == "uuid"` → `users.role_uuid`
+
+Override a non-conventional FK with
+`#[model(belongs_to(foreign_key = "custom_role_id"))]`.
+
+`includes(...)` accepts anything convertible into `AssociationName` (`&str`, `String`, and the
+generated `User::ROLE` constant), validates the association and resolved FK against the model
+metadata, and adds a `LEFT JOIN` plus prefixed target columns to the query:
+
+```sql
+SELECT
+    users.*,
+    role.id   AS role__id,
+    role.name AS role__name
+FROM users
+LEFT JOIN roles AS role ON role.id = users.role_id
+WHERE users.name = ?
+ORDER BY users.name ASC
+```
+
+- The target table is aliased to the association name, so multiple associations to the same target
+  (`author` and `editor` both targeting `User`) work without collisions.
+- If the SELECT list is still the default `*`, it becomes `users.*`; custom `select` fragments are
+  preserved and the association columns are appended. Query conditions and structured `order_by`
+  columns are qualified with the main table while includes are active, avoiding ambiguity with
+  joined columns.
+- `LEFT JOIN` keeps parent rows whose FK is `NULL` or points at a missing row.
+- A single SQL statement is emitted for the parent query — no per-row N+1 lookups.
+- `user.role == None` means the association was not included, the FK was `NULL`, or the joined row
+  was missing. `includes` does not populate nested associations on the target.
+- `count()` ignores association joins and projections.
+- Association fields are excluded from `COLUMNS`, writes, `to_json()`/`Serialize`, and validation.
+- Hand-written models used as an include target must implement `Model::from_row_prefixed`; derived
+  models get it automatically. Hand-written models that declare associations populate
+  `Model::BELONGS_TO` manually.
+
+Only `belongs_to` is supported currently; `has_many`, `has_one`, and `has_and_belongs_to_many` are
+planned separately.
+
+---
+
 ## CRUD
 
 ```rust
@@ -589,6 +682,7 @@ let users = User::query()
 | `select(fragment)`                                                            | `Self`         | Appends to the `SELECT` list (raw fragment). Defaults to `*`.|
 | `select_clear()`                                                              | `Self`         | Empties the `SELECT` list.                                   |
 | `join(sql, params)`                                                           | `Result<Self>` | Raw join appended after `FROM`; validates `?` arity.         |
+| `includes(association)`                                                       | `Result<Self>` | Adds a named `belongs_to` join and prefixed projection; accepts `&str`, `String`, or generated constants. Unknown associations/FKs error. |
 | `limit(n)` / `offset(n)`                                                      | `Self`         |                                                              |
 
 `where_*` conditions and `join`s are combined with `AND`. Join bind parameters always come before

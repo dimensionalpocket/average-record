@@ -1,8 +1,10 @@
 //! Mirrors the hand-written `Model` example in `rust/README.md` to ensure the documented
 //! macro-free API compiles.
 
-use average_record::{Model, ModelHooks, Result, SqlValue};
-use sqlx::{Row, sqlite::SqliteRow};
+use average_record::{Error, Model, ModelHooks, Result, SqlValue};
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{Connection, Row, Sqlite, SqliteConnection, sqlite::SqliteRow};
+use std::str::FromStr;
 
 pub struct User {
     pub id: i64,
@@ -78,4 +80,19 @@ fn manual_model_matches_the_documented_shape() {
     assert!(user.is_new());
     assert_eq!(user.primary_key_value(), 0);
     assert_eq!(user.to_values().unwrap().len(), User::COLUMNS.len());
+    assert!(User::BELONGS_TO.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn manual_model_prefixed_decoding_requires_an_explicit_implementation() {
+    let options = SqliteConnectOptions::from_str("sqlite::memory:").unwrap();
+    let mut conn = SqliteConnection::connect_with(&options).await.unwrap();
+    let row = sqlx::query::<Sqlite>("SELECT 1 AS role__id")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    match User::from_row_prefixed(&row, "role__") {
+        Err(Error::Record(_)) => {}
+        _ => panic!("expected Error::Record"),
+    }
 }
