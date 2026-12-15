@@ -94,8 +94,8 @@ impl Model for TestModel {
         })
     }
 
-    fn to_values(&self) -> Vec<SqlValue> {
-        vec![
+    fn to_values(&self) -> Result<Vec<SqlValue>> {
+        Ok(vec![
             self.id.into(),
             self.name.clone().into(),
             self.status.clone().into(),
@@ -104,7 +104,7 @@ impl Model for TestModel {
             self.created_at.clone().into(),
             self.updated_at.clone().into(),
             self.secret.clone().into(),
-        ]
+        ])
     }
 
     fn primary_key_value(&self) -> i64 {
@@ -152,8 +152,8 @@ impl Model for HookModel {
         })
     }
 
-    fn to_values(&self) -> Vec<SqlValue> {
-        vec![self.id.into(), self.name.clone().into()]
+    fn to_values(&self) -> Result<Vec<SqlValue>> {
+        Ok(vec![self.id.into(), self.name.clone().into()])
     }
 
     fn primary_key_value(&self) -> i64 {
@@ -215,8 +215,8 @@ impl Model for ValidatedModel {
         })
     }
 
-    fn to_values(&self) -> Vec<SqlValue> {
-        vec![self.id.into(), self.name.clone().into()]
+    fn to_values(&self) -> Result<Vec<SqlValue>> {
+        Ok(vec![self.id.into(), self.name.clone().into()])
     }
 
     fn primary_key_value(&self) -> i64 {
@@ -257,13 +257,13 @@ impl Model for MillisModel {
         })
     }
 
-    fn to_values(&self) -> Vec<SqlValue> {
-        vec![
+    fn to_values(&self) -> Result<Vec<SqlValue>> {
+        Ok(vec![
             self.id.into(),
             self.name.clone().into(),
             self.created_ts.into(),
             self.updated_ts.into(),
-        ]
+        ])
     }
 
     fn primary_key_value(&self) -> i64 {

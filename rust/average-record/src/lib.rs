@@ -60,6 +60,7 @@ pub use migrations::{MigrationDirection, Migrator, MigratorOptions};
 /// Implementation details re-exported for the derive macro. Not part of the public API.
 #[doc(hidden)]
 pub mod __private {
+    pub use crate::model::{json_from_sql, json_to_sql};
     pub use crate::validation::collect as validation_errors;
     pub use serde;
     pub use serde_json;

@@ -12,6 +12,7 @@ on top of the connection you give it.
 - [The connection model](#the-connection-model)
 - [Defining a model](#defining-a-model)
 - [Primary keys](#primary-keys)
+- [JSON columns](#json-columns)
 - [CRUD](#crud)
 - [Queries](#queries)
 - [Validation](#validation)
@@ -242,6 +243,7 @@ pub struct User {
 | `#[model(timestamps(created = "...", updated = "...", format = "..."))]` | struct | Custom timestamp column names; an omitted `created`/`updated` disables that column. |
 | `#[model(primary_key)]`       | field     | Marks the primary key (defaults to a column named `id`). Must be `i64`; `0` means new. |
 | `#[model(column = "locked")]` | field     | Maps a Rust field to a differently named column.                        |
+| `#[model(json)]`              | field     | Serialize/deserialize the field with `serde_json` into its column (combine with `#[model(column = "...")]`); the field type must implement `Serialize`/`DeserializeOwned`. |
 | `#[model(virtual)]`           | field     | Non-persisted projection field (excluded from `COLUMNS` and writes).    |
 | `#[redacted]`                 | field     | Redacted in `to_json`, `persisted`, and `changes` when redaction is on. |
 | `#[validate(...)]`            | field     | Field validation rules (from `validator`).                              |
@@ -317,15 +319,19 @@ impl Model for User {
         })
     }
 
-    fn to_values(&self) -> Vec<SqlValue> {
-        vec![
+    fn to_values(&self) -> Result<Vec<SqlValue>> {
+        Ok(vec![
             self.id.into(),
             self.team_id.into(),
             self.name.clone().into(),
             self.locked.into(),
             self.created_at.clone().into(),
             self.updated_at.clone().into(),
-        ]
+        ])
+    }
+
+    fn primary_key_value(&self) -> i64 {
+        self.id
     }
 
     fn set_primary_key(&mut self, id: i64) {
@@ -358,8 +364,8 @@ row with `id = 0` can only appear through a write that bypasses the library; for
 consistently treats the record as unsaved. Hosts that want to reject out-of-band writes can add
 `CHECK (id != 0)` to their schema as optional hardening.
 
-Hand-written models must implement `set_primary_key`; there is no default, so a forgotten assignment is
-a compile error rather than a silent no-op.
+Hand-written models must implement `primary_key_value` and `set_primary_key`; neither has a
+default, so a forgotten method is a compile error rather than a silent fallback.
 
 ---
 
@@ -442,6 +448,52 @@ impl Model for Event {
 ```
 
 `to_json()`/`Serialize` emit a JSON number for epoch-millisecond columns.
+
+---
+
+## JSON columns
+
+Mark a persisted field with `#[model(json)]` to store JSON text in SQLite while keeping the typed
+Rust value on the model. Combine `column = "..."` with `json` when the field name differs from the
+column name (in one attribute or separate `#[model(...)]` attributes):
+
+```rust
+use average_record::{Model, ModelHooks};
+
+#[derive(Model, Debug, Clone, Default)]
+#[model(table = "roles", timestamps = "epoch_millis")]
+pub struct Role {
+    #[model(primary_key)]
+    pub id: i64,
+    pub name: String,
+    #[model(column = "permissions_json", json)]
+    pub permissions: Vec<String>,
+    #[model(json)]
+    pub metadata: Option<serde_json::Value>,
+    pub is_default: bool,
+    pub created_ts: i64,
+    pub updated_ts: i64,
+}
+
+impl ModelHooks for Role {}
+```
+
+- Storage is `TEXT` containing JSON, encoded and decoded with `serde_json`. The field type must
+  implement `serde::Serialize` and `serde::de::DeserializeOwned`.
+- `Option<T>` maps `None` to SQL `NULL` and `Some(value)` to serialized JSON text. Non-`Option`
+  fields always serialize, so `serde_json::Value::Null` is stored as the text `null`, not SQL `NULL`.
+  `Option<T>` detection is syntactic: type aliases such as `type Maybe<T> = Option<T>` are not
+  recognized as optional.
+- Encoding/decoding failures return `Error::Json` with table and column context (the message includes
+  the underlying `serde_json` error; field values are not included).
+- `to_json()` and derived `Serialize` emit **decoded** JSON values for JSON columns under the
+  column-name key: `permissions` appears as `"permissions_json": ["is_admin", ...]`, not as an
+  escaped JSON string. Redaction still applies.
+- `persisted()` and `Change.before`/`after` keep the raw SQLite `SqlValue`s, so JSON columns are
+  `SqlValue::Text` there.
+- Hand-written models using JSON columns implement their own encode/decode in `from_row`/`to_values`,
+  list the columns in `Model::JSON_COLUMNS`, and implement `primary_key_value` directly.
+- `#[model(json)]` is rejected on primary-key, virtual, and timestamp columns.
 
 ---
 
@@ -746,7 +798,7 @@ pub password_digest: Option<String>,
 ```
 
 ```rust
-let public_json = user.to_json(true);                       // { "email": "[redacted]", ... }
+let public_json = user.to_json(true).unwrap();              // { "email": "[redacted]", ... }
 let persisted   = user.persisted(&mut conn, true).await?;   // DB state, redacted
 let diff        = user.changes(&mut conn, false).await?;    // current vs DB, unredacted
 
@@ -860,13 +912,15 @@ async fn rename(user: &mut User, conn: &mut sqlx::SqliteConnection) -> Result<()
             Err(Error::Validation(errors))
         }
         Err(Error::Sqlite(e)) => Err(Error::Sqlite(e)),
+        Err(Error::Json(e)) => Err(Error::Json(e)),
         Err(other) => Err(other),
     }
 }
 ```
 
 `Error` variants include `Validation(Vec<ValidationError>)`, `Sqlite(sqlx::Error)`,
-`Io(std::io::Error)`, `Migration(String)`, and `Record(String)`.
+`Io(std::io::Error)`, `Migration(String)`, `Record(String)`, and `Json(String)`. JSON encoding and
+decoding failures (for `#[model(json)]` columns) return `Error::Json` with table/column context.
 
 ---
 

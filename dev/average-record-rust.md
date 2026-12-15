@@ -471,10 +471,15 @@ pub trait Model: Sized + Send + 'static {
     const PRIMARY_KEY: &'static str = "id";
     const COLUMNS: &'static [&'static str];
     const REDACTED_COLUMNS: &'static [&'static str] = &[];
+    const JSON_COLUMNS: &'static [&'static str] = &[]; // persisted columns stored as JSON text
     const TIMESTAMPS: Timestamps = Timestamps::ISO8601; // per-model columns + format
 
     fn from_row(row: &SqliteRow) -> Result<Self>;
-    fn to_values(&self) -> Vec<SqlValue>;
+    fn to_values(&self) -> Result<Vec<SqlValue>>;
+    fn primary_key_value(&self) -> i64;
+    fn get_column(&self, column: &str) -> Result<Option<SqlValue>> { /* ... */ }
+    fn to_json(&self, redact: bool) -> Result<serde_json::Value> { /* ... */ }
+    fn set_timestamps(&mut self, skip_updated_at: bool) -> Result<()> { /* ... */ }
 
     // Reads are connection-based and provided by the trait.
     async fn find(conn: &mut SqliteConnection, id: i64) -> Result<Option<Self>> { /* ... */ }
@@ -548,7 +553,7 @@ begin/commit). They delegate hook and validation calls to `ModelHooks`:
 // Illustrative flow inside save_within_with_options.
 self.validate_custom(&mut *tx).await?;             // DB-dependent validation in the same tx (ModelHooks)
 if is_new { self.before_create(&mut *tx).await? } else { self.before_update(&mut *tx).await? }
-self.set_timestamps(opts.skip_updated_at);
+self.set_timestamps(opts.skip_updated_at)?;
 insert_or_update(&mut *tx, self).await?;           // DML inside the transaction
 if is_new { self.after_create(&mut *tx).await? } else { self.after_update(&mut *tx).await? }
 self.after_save(&mut *tx).await?;
@@ -698,11 +703,15 @@ impl Model for Song {
         })
     }
 
-    fn to_values(&self) -> Vec<SqlValue> {
-        vec![
+    fn to_values(&self) -> Result<Vec<SqlValue>> {
+        Ok(vec![
             self.id.into(), self.artist_id.into(), self.title.clone().into(),
             self.original_title.clone().into(), /* ... */
-        ]
+        ])
+    }
+
+    fn primary_key_value(&self) -> i64 {
+        self.id.unwrap_or(0)
     }
 
     // save_within / destroy_within provided by the trait; override hooks as needed.
@@ -735,9 +744,9 @@ pub struct Song {
 }
 ```
 
-The derive generates `TABLE_NAME`, `COLUMNS` (persisted fields only), `from_row`, `to_values`,
-`REDACTED_COLUMNS` (from `#[redacted]`), and blank hook defaults. `bool <-> i64` and similar
-mappings are emitted as ordinary safe code.
+The derive generates `TABLE_NAME`, `COLUMNS` (persisted fields only), `JSON_COLUMNS` (from
+`#[model(json)]`), `from_row`, `to_values`, `REDACTED_COLUMNS` (from `#[redacted]`), and blank hook
+defaults. `bool <-> i64` and similar mappings are emitted as ordinary safe code.
 
 ### Async strategy
 
@@ -803,6 +812,8 @@ pub enum Error {
     Migration(String),
     #[error("record error: {0}")]
     Record(String),
+    #[error("json error: {0}")]
+    Json(String),
 }
 ```
 
@@ -818,9 +829,9 @@ pub enum Error {
 - **UPDATE** writes every column in `COLUMNS` except the PK, with `WHERE {PRIMARY_KEY} = ?`.
 - **DELETE** (`destroy_*`) deletes by `WHERE {PRIMARY_KEY} = ?`; `after_destroy` runs after the DML,
   inside the same transaction.
-- Column order everywhere is exactly the order of `COLUMNS`; `to_values()` returns values in the same
-  order, and the builder must assert `to_values().len() == COLUMNS.len()` (a debug assertion or a
-  `Result` error) to catch manual-impl mistakes.
+- Column order everywhere is exactly the order of `COLUMNS`; `to_values()` returns
+  `Result<Vec<SqlValue>>` in the same order, and callers assert `to_values()?.len() == COLUMNS.len()`
+  (a `Result` error) to catch manual-impl mistakes.
 - There is **no** implicit "save if dirty"; `save` always issues the DML. Downstream apps that want
   conditional saves check `changed(conn)` first.
 
@@ -912,6 +923,24 @@ Two ergonomic conveniences affect signatures and must be honored:
   themselves). This is a **new dependency on models** vs the TS API (which got JSON for free); flag it
   as a deliberate consequence. The core crate already depends on `serde`/`serde_json` (decision
   4/change tracking), so this adds no new crate, only a derive requirement on models.
+
+### JSON columns
+
+- `#[model(json)]` on a persisted field stores its value as JSON `TEXT` using `serde_json` while
+  exposing the normal typed Rust value (`Vec<T>`, a struct, `serde_json::Value`, etc.).
+  Combine with `column = "..."` when field and column names differ; both
+  `#[model(column = "permissions_json", json)]` and separate attributes work.
+- `Option<T>` maps `None` to SQL `NULL` and `Some(value)` to JSON text; non-`Option` fields always
+  serialize (so `serde_json::Value::Null` stores the text `null`). `Option<T>` detection is syntactic
+  (type aliases are not recognized).
+- The derive emits `JSON_COLUMNS` in declaration order. JSON fields cannot be primary-key, virtual,
+  or timestamp columns, and `set_column` arms are skipped for JSON fields.
+- Generated `from_row`/`to_values` call `__private::json_from_sql`/`json_to_sql`, which map
+  `serde_json` failures to `Error::Json` with table/column context. `to_values` is fallible, which is
+  why `get_column`, `to_json`, and `set_timestamps` return `Result`.
+- `Model::to_json` and derived `Serialize` emit decoded JSON values for `JSON_COLUMNS`;
+  `persisted()` and `Change` keep raw `SqlValue` text. Hand-written models implement JSON
+  encode/decode themselves and list columns in `JSON_COLUMNS`.
 
 ### Validation details
 

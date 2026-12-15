@@ -27,4 +27,8 @@ pub enum Error {
     /// A general record/query error (unknown column, empty select list, and so on).
     #[error("record error: {0}")]
     Record(String),
+
+    /// JSON encoding or decoding failed for a column.
+    #[error("json error: {0}")]
+    Json(String),
 }

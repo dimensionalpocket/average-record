@@ -41,8 +41,9 @@ design choice, except `backupToFile`, which has no Rust equivalent at any layer.
 | **Placeholder arity validation**: `where_raw` and `join` error when the `?` count differs from the parameter count | `rust/average-record/src/query.rs` | Bun silently accepts mismatched params. |
 | `order_by_raw(expr, dir)` | `rust/average-record/src/query.rs` | Order by an alias or subquery; Bun only has `orderBy(column, dir)`. |
 | **Virtual/projection fields** (`#[model(virtual)]`) | `rust/average-record/src/model.rs` | A projection (`s.score`) can hydrate a typed field and is excluded from `COLUMNS` and writes. Bun maps rows to instances by schema keys, so extra selected columns are dropped; only raw rows see them. |
-| Typed error enum: `Error::{Validation, Sqlite, Io, Migration, Record}` returned from every API | `rust/average-record/src/error.rs` | Bun throws plain `Error` subclasses (`RecordInvalid` carries the array); there is no single typed enum over every failure mode. |
+| Typed error enum: `Error::{Validation, Sqlite, Io, Migration, Record, Json}` returned from every API | `rust/average-record/src/error.rs` | Bun throws plain `Error` subclasses (`RecordInvalid` carries the array); there is no single typed enum over every failure mode. |
 | Models implemented without the derive macro | `rust/average-record/src/model.rs` | Macro-free escape hatch; Bun's class model is inherently manual. |
+| **Typed JSON columns** (`#[model(json)]`) plus fallible `to_values` / JSON-aware `to_json` | `rust/average-record/src/model.rs`, `rust/average-record-derive/src/lib.rs` | A persisted field keeps its typed Rust value (`Vec<T>`, struct, `serde_json::Value`, etc.) while stored as JSON `TEXT`, with `Option<T>` mapped to SQL `NULL` and `to_json`/`Serialize` emitting decoded values. Bun has no equivalent column codec configuration in this plan. |
 
 ## Parity (no gap, despite surface differences)
 

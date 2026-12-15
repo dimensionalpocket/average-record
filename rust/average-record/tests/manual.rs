@@ -40,15 +40,19 @@ impl Model for User {
         })
     }
 
-    fn to_values(&self) -> Vec<SqlValue> {
-        vec![
+    fn to_values(&self) -> Result<Vec<SqlValue>> {
+        Ok(vec![
             self.id.into(),
             self.team_id.into(),
             self.name.clone().into(),
             self.locked.into(),
             self.created_at.clone().into(),
             self.updated_at.clone().into(),
-        ]
+        ])
+    }
+
+    fn primary_key_value(&self) -> i64 {
+        self.id
     }
 
     fn set_primary_key(&mut self, id: i64) {
@@ -73,5 +77,5 @@ fn manual_model_matches_the_documented_shape() {
     };
     assert!(user.is_new());
     assert_eq!(user.primary_key_value(), 0);
-    assert_eq!(user.to_values().len(), User::COLUMNS.len());
+    assert_eq!(user.to_values().unwrap().len(), User::COLUMNS.len());
 }

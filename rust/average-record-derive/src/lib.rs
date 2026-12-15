@@ -20,6 +20,8 @@ use syn::{Data, DeriveInput, Fields, Type, parse_macro_input};
 ///   plain `i64`; `0` means "new record".
 /// - `#[model(column = "locked")]` — maps a Rust field to a differently named column.
 /// - `#[model(virtual)]` — non-persisted projection field.
+/// - `#[model(json)]` — persist the field as JSON text using `serde_json`; combine with
+///   `column = "..."` when the field and column names differ.
 /// - `#[redacted]` — redacted in `to_json`, `persisted`, and `changes`.
 #[proc_macro_derive(Model, attributes(model, redacted))]
 pub fn derive_model(input: TokenStream) -> TokenStream {
@@ -36,7 +38,16 @@ struct FieldInfo {
     column: String,
     is_virtual: bool,
     is_primary: bool,
+    is_json: bool,
     is_redacted: bool,
+}
+
+#[derive(Default)]
+struct FieldOptions {
+    column: Option<String>,
+    is_virtual: bool,
+    is_primary: bool,
+    is_json: bool,
 }
 
 fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
@@ -61,13 +72,15 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     let mut fields = Vec::new();
     for field in &named.named {
         let ident = field.ident.clone().expect("named field");
-        let column = field_column(field).unwrap_or_else(|| ident.to_string());
+        let options = field_options(field)?;
+        let column = options.column.unwrap_or_else(|| ident.to_string());
         fields.push(FieldInfo {
             ident,
             ty: field.ty.clone(),
             column,
-            is_virtual: has_flag(field, "virtual")?,
-            is_primary: has_flag(field, "primary_key")?,
+            is_virtual: options.is_virtual,
+            is_primary: options.is_primary,
+            is_json: options.is_json,
             is_redacted: field
                 .attrs
                 .iter()
@@ -105,9 +118,15 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
         .filter(|field| field.is_redacted)
         .map(|field| field.column.as_str())
         .collect();
+    let json_columns: Vec<&str> = persisted
+        .iter()
+        .filter(|field| field.is_json)
+        .map(|field| field.column.as_str())
+        .collect();
 
     validate_timestamps(name, &persisted, &timestamps)?;
     let timestamp_columns = [timestamps.created.as_deref(), timestamps.updated.as_deref()];
+    validate_json_fields(&fields, primary, &timestamp_columns)?;
     let created_column = option_str(&timestamps.created);
     let updated_column = option_str(&timestamps.updated);
     let timestamp_format = match timestamps.format {
@@ -123,6 +142,25 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
             quote! {
                 #ident: row.try_get::<#ty, _>(#column).ok().flatten()
             }
+        } else if field.is_json {
+            let ty = &field.ty;
+            if let Some(inner) = option_inner_type(ty) {
+                quote! {
+                    #ident: match row.try_get::<::std::option::Option<::std::string::String>, _>(#column)? {
+                        ::std::option::Option::Some(raw) => ::std::option::Option::Some(
+                            average_record::__private::json_from_sql::<#inner>(&raw, #table, #column)?
+                        ),
+                        ::std::option::Option::None => ::std::option::Option::None,
+                    }
+                }
+            } else {
+                quote! {
+                    #ident: {
+                        let raw: ::std::string::String = row.try_get(#column)?;
+                        average_record::__private::json_from_sql::<#ty>(&raw, #table, #column)?
+                    }
+                }
+            }
         } else {
             quote! {
                 #ident: row.try_get(#column)?
@@ -132,50 +170,71 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
 
     let to_values = persisted.iter().map(|field| {
         let ident = &field.ident;
-        quote! { self.#ident.clone().into() }
-    });
-
-    let set_column_arms = persisted.iter().filter_map(|field| {
-        let ident = &field.ident;
         let column = &field.column;
-        if is_string_type(&field.ty) {
-            Some(quote! {
-                #column => {
-                    if let Some(text) = value.as_str() {
-                        self.#ident = text.to_string();
+        if field.is_json {
+            if option_inner_type(&field.ty).is_some() {
+                quote! {
+                    match &self.#ident {
+                        ::std::option::Option::Some(value) => {
+                            average_record::__private::json_to_sql(value, #table, #column)?
+                        }
+                        ::std::option::Option::None => average_record::SqlValue::Null,
                     }
                 }
-            })
-        } else if is_option_string(&field.ty) {
-            Some(quote! {
-                #column => {
-                    self.#ident = value.as_str().map(str::to_string);
+            } else {
+                quote! {
+                    average_record::__private::json_to_sql(&self.#ident, #table, #column)?
                 }
-            })
-        } else if timestamp_columns.contains(&Some(column.as_str())) {
-            // Integer timestamp columns. Scoped to the configured timestamp columns so other
-            // numeric columns do not become settable through `set_column`.
-            if is_i64(&field.ty) {
+            }
+        } else {
+            quote! { self.#ident.clone().into() }
+        }
+    });
+
+    let set_column_arms = persisted
+        .iter()
+        .filter(|field| !field.is_json)
+        .filter_map(|field| {
+            let ident = &field.ident;
+            let column = &field.column;
+            if is_string_type(&field.ty) {
                 Some(quote! {
                     #column => {
-                        if let Some(value) = value.as_i64() {
-                            self.#ident = value;
+                        if let Some(text) = value.as_str() {
+                            self.#ident = text.to_string();
                         }
                     }
                 })
-            } else if is_option_i64(&field.ty) {
+            } else if is_option_string(&field.ty) {
                 Some(quote! {
                     #column => {
-                        self.#ident = value.as_i64();
+                        self.#ident = value.as_str().map(str::to_string);
                     }
                 })
+            } else if timestamp_columns.contains(&Some(column.as_str())) {
+                // Integer timestamp columns. Scoped to the configured timestamp columns so other
+                // numeric columns do not become settable through `set_column`.
+                if is_i64(&field.ty) {
+                    Some(quote! {
+                        #column => {
+                            if let Some(value) = value.as_i64() {
+                                self.#ident = value;
+                            }
+                        }
+                    })
+                } else if is_option_i64(&field.ty) {
+                    Some(quote! {
+                        #column => {
+                            self.#ident = value.as_i64();
+                        }
+                    })
+                } else {
+                    None
+                }
             } else {
                 None
             }
-        } else {
-            None
-        }
-    });
+        });
 
     let has_validate = derives_validate(&input) || has_validate_attributes(&input);
     let validate_fields = if has_validate {
@@ -199,6 +258,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
             const PRIMARY_KEY: &'static str = #primary_column;
             const COLUMNS: &'static [&'static str] = &[#(#columns),*];
             const REDACTED_COLUMNS: &'static [&'static str] = &[#(#redacted),*];
+            const JSON_COLUMNS: &'static [&'static str] = &[#(#json_columns),*];
             const TIMESTAMPS: average_record::Timestamps = average_record::Timestamps {
                 created: #created_column,
                 updated: #updated_column,
@@ -212,8 +272,8 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 })
             }
 
-            fn to_values(&self) -> ::std::vec::Vec<average_record::SqlValue> {
-                vec![#(#to_values),*]
+            fn to_values(&self) -> average_record::Result<::std::vec::Vec<average_record::SqlValue>> {
+                ::std::result::Result::Ok(vec![#(#to_values),*])
             }
 
             fn primary_key_value(&self) -> i64 {
@@ -253,7 +313,8 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
             where
                 S: average_record::__private::serde::Serializer,
             {
-                let value = <Self as average_record::Model>::to_json(self, false);
+                let value = <Self as average_record::Model>::to_json(self, false)
+                    .map_err(<S::Error as average_record::__private::serde::ser::Error>::custom)?;
                 average_record::__private::serde::Serialize::serialize(&value, serializer)
             }
         }
@@ -469,46 +530,58 @@ fn option_str(value: &Option<String>) -> TokenStream2 {
     }
 }
 
-fn field_column(field: &syn::Field) -> Option<String> {
-    let mut column = None;
-    for attr in &field.attrs {
-        if !attr.path().is_ident("model") {
-            continue;
-        }
-        let _ = attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("column")
-                && let Ok(value) = meta.value().and_then(|value| value.parse::<syn::LitStr>())
-            {
-                column = Some(value.value());
-            }
-            Ok(())
-        });
-    }
-    column
-}
-
-fn has_flag(field: &syn::Field, flag: &str) -> syn::Result<bool> {
-    let mut found = false;
+fn field_options(field: &syn::Field) -> syn::Result<FieldOptions> {
+    let mut options = FieldOptions::default();
     for attr in &field.attrs {
         if !attr.path().is_ident("model") {
             continue;
         }
         attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("virtual") || meta.path.is_ident("primary_key") {
-                if meta.path.is_ident(flag) {
-                    found = true;
-                }
-                // Accept both flags without an error so a single attribute may carry either.
-                Ok(())
-            } else if meta.path.is_ident("column") {
-                let _ = meta.value()?.parse::<syn::LitStr>()?;
-                Ok(())
-            } else {
-                Ok(())
+            if meta.path.is_ident("column") {
+                let value: syn::LitStr = meta.value()?.parse()?;
+                options.column = Some(value.value());
+            } else if meta.path.is_ident("virtual") {
+                options.is_virtual = true;
+            } else if meta.path.is_ident("primary_key") {
+                options.is_primary = true;
+            } else if meta.path.is_ident("json") {
+                options.is_json = true;
             }
+            Ok(())
         })?;
     }
-    Ok(found)
+    Ok(options)
+}
+
+fn validate_json_fields(
+    fields: &[FieldInfo],
+    primary: &FieldInfo,
+    timestamp_columns: &[Option<&str>],
+) -> syn::Result<()> {
+    for field in fields.iter().filter(|field| field.is_json) {
+        if field.is_virtual {
+            return Err(syn::Error::new_spanned(
+                &field.ident,
+                "#[derive(Model)] json is only valid on persisted fields",
+            ));
+        }
+        if field.ident == primary.ident {
+            return Err(syn::Error::new_spanned(
+                &field.ident,
+                "#[derive(Model)] the primary key cannot be a JSON column",
+            ));
+        }
+        if timestamp_columns.contains(&Some(field.column.as_str())) {
+            return Err(syn::Error::new_spanned(
+                &field.ident,
+                format!(
+                    "#[derive(Model)] timestamp column `{}` cannot be a JSON column",
+                    field.column
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn derives_validate(input: &DeriveInput) -> bool {
@@ -599,4 +672,26 @@ fn is_option_of(ty: &Type, inner: fn(&Type) -> bool) -> bool {
         syn::GenericArgument::Type(ty) => inner(ty),
         _ => false,
     })
+}
+
+fn option_inner_type(ty: &Type) -> Option<&Type> {
+    let Type::Path(path) = ty else {
+        return None;
+    };
+    let segment = path.path.segments.last()?;
+    if segment.ident != "Option" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+        return None;
+    };
+    let mut types = arguments.args.iter().filter_map(|argument| match argument {
+        syn::GenericArgument::Type(ty) => Some(ty),
+        _ => None,
+    });
+    let inner = types.next()?;
+    if types.next().is_some() || arguments.args.len() != 1 {
+        return None;
+    }
+    Some(inner)
 }
