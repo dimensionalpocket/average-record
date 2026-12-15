@@ -56,7 +56,7 @@ tag:
 <!-- x-release-please-start-version -->
 ```toml
 [dependencies]
-average-record = { git = "https://github.com/dimensionalpocket/average-record", tag = "0.5.0", features = ["derive"] }
+average-record = { git = "https://github.com/dimensionalpocket/average-record", tag = "0.6.0", features = ["derive"] }
 ```
 <!-- x-release-please-end -->
 
