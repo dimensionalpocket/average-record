@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.6.0](https://github.com/dimensionalpocket/average-record/compare/0.5.0...0.6.0) (2026-12-15)
+
+
+### ⚠ BREAKING CHANGES
+
+* add typed JSON columns and fallible model value conversion
+
+### Features
+
+* add typed JSON columns and fallible model value conversion ([76c13e2](https://github.com/dimensionalpocket/average-record/commit/76c13e2d5c94e9fe06327e093e021f90714d0f04))
+
 ## [0.5.0](https://github.com/dimensionalpocket/average-record/compare/0.4.0...0.5.0) (2026-11-02)
 
 
