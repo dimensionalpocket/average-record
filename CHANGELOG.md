@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/dimensionalpocket/average-record/compare/0.6.0...0.7.0) (2026-12-15)
+
+
+### Features
+
+* add named belongs_to associations with query includes ([7678f6c](https://github.com/dimensionalpocket/average-record/commit/7678f6c56551f92f2ea6773dcae95e677242cf1b))
+
 ## [0.6.0](https://github.com/dimensionalpocket/average-record/compare/0.5.0...0.6.0) (2026-12-15)
 
 
